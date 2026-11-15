@@ -1,0 +1,239 @@
+--- a/crates/gpui_linux/src/linux/wayland/client.rs
++++ b/crates/gpui_linux/src/linux/wayland/client.rs
+@@ -32,7 +32,7 @@
+ use wayland_client::{
+     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
+     protocol::{
+-        wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
++        wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_touch,
+         wl_shm_pool, wl_surface,
+     },
+ };
+@@ -220,6 +220,8 @@
+     data_device: Option<wl_data_device::WlDataDevice>,
+     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
+     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
++    ime_dentro: bool,
++    ime_habilitado: bool,
+     pre_edit_text: Option<String>,
+     ime_pre_edit: Option<String>,
+     composing: bool,
+@@ -247,6 +249,8 @@
+     enter_token: Option<()>,
+     button_pressed: Option<MouseButton>,
+     mouse_focused_window: Option<WaylandWindowStatePtr>,
++    /// El dedo que hace de puntero y el foco de ratón que había antes de apoyarlo.
++    touch_activo: Option<(i32, Option<WaylandWindowStatePtr>, Option<Point<Pixels>>)>,
+     keyboard_focused_window: Option<WaylandWindowStatePtr>,
+     loop_handle: LoopHandle<'static, WaylandClientStatePtr>,
+     cursor_style: Option<CursorStyle>,
+@@ -318,6 +322,25 @@
+             Some(PendingActivation::Window(window));
+     }
+ 
++    /// Con `text_input` habilitado el compositor cree que hay un campo activo y
++    /// saca el teclado en pantalla al tocar: solo se habilita cuando el último
++    /// fotograma de la ventana con foco registró un `input_handler`.
++    pub fn actualizar_ime(&self, quiere: bool) {
++        let client = self.get_client();
++        let state = client.borrow();
++        let (dentro, habilitado) = (state.ime_dentro, state.ime_habilitado);
++        drop(state);
++        if !dentro || quiere == habilitado {
++            return;
++        }
++        client.borrow_mut().ime_habilitado = quiere;
++        if quiere {
++            self.enable_ime();
++        } else {
++            self.disable_ime();
++        }
++    }
++
+     pub fn enable_ime(&self) {
+         let client = self.get_client();
+         let mut state = client.borrow_mut();
+@@ -651,6 +674,9 @@
+             horizontal_modifier: -1.0,
+             button_pressed: None,
+             mouse_focused_window: None,
++            touch_activo: None,
++            ime_dentro: false,
++            ime_habilitado: false,
+             keyboard_focused_window: None,
+             loop_handle: handle.clone(),
+             enter_token: None,
+@@ -1387,6 +1413,9 @@
+ 
+                 state.wl_keyboard = Some(keyboard);
+             }
++            if capabilities.contains(wl_seat::Capability::Touch) {
++                seat.get_touch(qh, ());
++            }
+             if capabilities.contains(wl_seat::Capability::Pointer) {
+                 let pointer = seat.get_pointer(qh, ());
+ 
+@@ -1658,12 +1687,15 @@
+         let mut state = client.borrow_mut();
+         match event {
+             zwp_text_input_v3::Event::Enter { .. } => {
++                state.ime_dentro = true;
++                let quiere = state.keyboard_focused_window.as_ref().is_some_and(|w| w.tiene_input_handler());
+                 drop(state);
+-                this.enable_ime();
++                this.actualizar_ime(quiere);
+             }
+             zwp_text_input_v3::Event::Leave { .. } => {
+                 drop(state);
+-                this.disable_ime();
++                this.actualizar_ime(false);
++                client.borrow_mut().ime_dentro = false;
+             }
+             zwp_text_input_v3::Event::CommitString { text } => {
+                 state.composing = false;
+@@ -1747,6 +1779,118 @@
+     })
+ }
+ 
++/// Un dedo se entrega como puntero: las vistas no tienen eventos táctiles y así
++/// clics, arrastres y mover la ventana funcionan sin tocarlas. Los demás dedos se
++/// ignoran; los gestos de varios los interpreta el compositor.
++impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
++    fn event(
++        this: &mut Self,
++        _: &wl_touch::WlTouch,
++        event: wl_touch::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        let client = this.get_client();
++        let mut state = client.borrow_mut();
++        match event {
++            wl_touch::Event::Down { serial, surface, id, x, y, .. } => {
++                if state.touch_activo.is_some() {
++                    return;
++                }
++                let Some(window) = get_window(&mut state, &surface.id()) else {
++                    return;
++                };
++                let previo = state.mouse_focused_window.replace(window.clone());
++                state.touch_activo = Some((id, previo, state.mouse_location));
++                state.serial_tracker.update(SerialKind::MousePress, serial);
++                let position = point(px(x as f32), px(y as f32));
++                let repetido = state.click.last_click.elapsed() < DOUBLE_CLICK_INTERVAL
++                    && state.click.last_mouse_button == Some(MouseButton::Left)
++                    && is_within_click_distance(state.click.last_location, position);
++                state.click.current_count = if repetido { state.click.current_count + 1 } else { 1 };
++                state.click.last_click = Instant::now();
++                state.click.last_mouse_button = Some(MouseButton::Left);
++                state.click.last_location = position;
++                state.mouse_location = Some(position);
++                state.button_pressed = Some(MouseButton::Left);
++                let (modifiers, click_count) = (state.modifiers, state.click.current_count);
++                drop(state);
++                // Sin el movimiento previo GPUI no sabría qué hay bajo el dedo.
++                window.handle_input(PlatformInput::MouseMove(MouseMoveEvent {
++                    position,
++                    pressed_button: None,
++                    modifiers,
++                }));
++                window.handle_input(PlatformInput::MouseDown(MouseDownEvent {
++                    button: MouseButton::Left,
++                    position,
++                    modifiers,
++                    click_count,
++                    first_mouse: false,
++                }));
++            }
++            wl_touch::Event::Motion { id, x, y, .. } => {
++                if state.touch_activo.as_ref().is_none_or(|(activo, ..)| *activo != id) {
++                    return;
++                }
++                let Some(window) = state.mouse_focused_window.clone() else {
++                    return;
++                };
++                let position = point(px(x as f32), px(y as f32));
++                state.mouse_location = Some(position);
++                let modifiers = state.modifiers;
++                drop(state);
++                window.handle_input(PlatformInput::MouseMove(MouseMoveEvent {
++                    position,
++                    pressed_button: Some(MouseButton::Left),
++                    modifiers,
++                }));
++            }
++            wl_touch::Event::Up { id, .. } => {
++                if state.touch_activo.as_ref().is_some_and(|(activo, ..)| *activo == id) {
++                    terminar_toque(state);
++                }
++            }
++            // El compositor se ha quedado el gesto: se suelta donde esté.
++            wl_touch::Event::Cancel => {
++                if state.touch_activo.is_some() {
++                    terminar_toque(state);
++                }
++            }
++            _ => {}
++        }
++    }
++}
++
++fn terminar_toque(mut state: std::cell::RefMut<'_, WaylandClientState>) {
++    let Some((_, previo, lugar)) = state.touch_activo.take() else {
++        return;
++    };
++    let Some(window) = state.mouse_focused_window.clone() else {
++        return;
++    };
++    let position = state.mouse_location.unwrap_or_default();
++    let (modifiers, click_count) = (state.modifiers, state.click.current_count);
++    state.button_pressed = None;
++    state.mouse_focused_window = previo;
++    state.mouse_location = lugar;
++    drop(state);
++    window.handle_input(PlatformInput::MouseUp(MouseUpEvent {
++        button: MouseButton::Left,
++        position,
++        modifiers,
++        click_count,
++    }));
++    // El hover se calcula con la última posición: sin esto se queda pegado donde
++    // se levantó el dedo. MouseExited no basta, no mueve esa posición.
++    window.handle_input(PlatformInput::MouseMove(MouseMoveEvent {
++        position: lugar.unwrap_or(point(px(-1.), px(-1.))),
++        pressed_button: None,
++        modifiers,
++    }));
++}
++
+ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+     fn event(
+         this: &mut Self,
+--- a/crates/gpui_linux/src/linux/wayland/window.rs
++++ b/crates/gpui_linux/src/linux/wayland/window.rs
+@@ -542,6 +542,10 @@
+ }
+ 
+ impl WaylandWindowStatePtr {
++    pub fn tiene_input_handler(&self) -> bool {
++        self.state.borrow().input_handler.is_some()
++    }
++
+     pub fn handle(&self) -> AnyWindowHandle {
+         self.state.borrow().handle
+     }
+@@ -1377,6 +1381,13 @@
+     fn completed_frame(&self) {
+         let state = self.borrow();
+         state.surface.commit();
++        // Tras pintar ya se sabe si en este fotograma hay un campo con foco.
++        if state.active {
++            let quiere = state.input_handler.is_some();
++            let client = state.client.clone();
++            drop(state);
++            client.actualizar_ime(quiere);
++        }
+     }
+ 
+     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

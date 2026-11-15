@@ -542,6 +542,10 @@ impl WaylandWindow {
 }
 
 impl WaylandWindowStatePtr {
+    pub fn tiene_input_handler(&self) -> bool {
+        self.state.borrow().input_handler.is_some()
+    }
+
     pub fn handle(&self) -> AnyWindowHandle {
         self.state.borrow().handle
     }
@@ -1377,6 +1381,13 @@ impl PlatformWindow for WaylandWindow {
     fn completed_frame(&self) {
         let state = self.borrow();
         state.surface.commit();
+        // Tras pintar ya se sabe si en este fotograma hay un campo con foco.
+        if state.active {
+            let quiere = state.input_handler.is_some();
+            let client = state.client.clone();
+            drop(state);
+            client.actualizar_ime(quiere);
+        }
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
