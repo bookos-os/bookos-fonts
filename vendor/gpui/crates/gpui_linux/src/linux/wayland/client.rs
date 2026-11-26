@@ -1,12 +1,15 @@
 use std::{
     cell::{RefCell, RefMut},
+    fs::File,
     hash::Hash,
-    os::fd::{AsRawFd, BorrowedFd},
+    io::Write as _,
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd},
     path::PathBuf,
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
 
+use anyhow::Context as _;
 use ashpd::WindowIdentifier;
 use calloop::{
     EventLoop, LoopHandle,
@@ -82,7 +85,9 @@ use crate::linux::{
     keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, open_uri_internal,
     read_fd, reveal_path_internal,
     wayland::{
-        clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
+        clipboard::{
+            COPIED_FILES_MIME_TYPE, Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES,
+        },
         cursor::Cursor,
         serial::{SerialKind, SerialTracker},
         to_shape,
@@ -270,6 +275,62 @@ struct ArrastreSaliente {
     fuente: wl_data_source::WlDataSource,
     ofertas: Vec<(&'static str, Vec<u8>)>,
     ventana: WaylandWindowStatePtr,
+    _icono: Option<IconoArrastre>,
+}
+
+struct IconoArrastre {
+    superficie: wl_surface::WlSurface,
+    bufer: wl_buffer::WlBuffer,
+}
+
+impl IconoArrastre {
+    fn nuevo(globals: &Globals, imagen: &gpui::RenderImage) -> anyhow::Result<Self> {
+        let mut pixeles = imagen
+            .as_bytes(0)
+            .context("icono de arrastre sin imagen")?
+            .to_vec();
+        let tamano = imagen.size(0);
+        let longitud = i32::try_from(pixeles.len())?;
+        anyhow::ensure!(longitud > 0, "icono de arrastre vacío");
+        // wl_shm usa alfa premultiplicada y ARGB en el orden nativo de la máquina.
+        for pixel in pixeles.chunks_exact_mut(4) {
+            let alfa = u16::from(pixel[3]);
+            for canal in &mut pixel[..3] {
+                *canal = ((u16::from(*canal) * alfa + 127) / 255) as u8;
+            }
+            if cfg!(target_endian = "big") {
+                pixel.reverse();
+            }
+        }
+        // SAFETY: el nombre es una cadena C y el descriptor válido se transfiere a File.
+        let fd = unsafe { libc::memfd_create(c"bookos-dnd".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("memoria para el icono de arrastre");
+        }
+        // SAFETY: fd es un descriptor recién creado que no se comparte con otro File.
+        let mut archivo = unsafe { File::from_raw_fd(fd) };
+        archivo.write_all(&pixeles)?;
+        let pool = globals.shm.create_pool(archivo.as_fd(), longitud, &globals.qh, ());
+        let bufer = pool.create_buffer(
+            0,
+            tamano.width.0,
+            tamano.height.0,
+            tamano.width.0 * 4,
+            wl_shm::Format::Argb8888,
+            &globals.qh,
+            (),
+        );
+        pool.destroy();
+        let superficie = globals.compositor.create_surface(&globals.qh, ());
+        Ok(Self { superficie, bufer })
+    }
+}
+
+impl Drop for IconoArrastre {
+    fn drop(&mut self) {
+        self.superficie.destroy();
+        self.bufer.destroy();
+    }
 }
 
 pub struct DragState {
@@ -924,11 +985,16 @@ impl LinuxClient for WaylandClient {
             return;
         };
         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
-            state.clipboard.set(item);
+            let es_archivo = item.files().is_some();
+            state.clipboard.set(item.clone());
             let serial = state
                 .serial_tracker
                 .latest_of(&[SerialKind::KeyPress, SerialKind::MousePress]);
-            let data_source = data_device_manager.create_data_source(&state.globals.qh, ());
+            let data_source = data_device_manager.create_data_source(&state.globals.qh, item);
+            if es_archivo {
+                data_source.offer(FILE_LIST_MIME_TYPE.to_string());
+                data_source.offer(COPIED_FILES_MIME_TYPE.to_string());
+            }
             for mime_type in TEXT_MIME_TYPES {
                 data_source.offer(mime_type.to_string());
             }
@@ -937,14 +1003,14 @@ impl LinuxClient for WaylandClient {
         }
     }
 
-    fn start_external_drag(&self, paths: &[PathBuf]) {
+    fn start_external_drag(&self, paths: &[PathBuf], icon: Option<(&gpui::RenderImage, i32)>) -> bool {
         let mut state = self.0.borrow_mut();
         let (Some(manager), Some(device), Some(window)) = (
             state.globals.data_device_manager.clone(),
             state.data_device.clone(),
             state.mouse_focused_window.clone(),
         ) else {
-            return;
+            return false;
         };
         let uris: Vec<String> = paths
             .iter()
@@ -952,7 +1018,7 @@ impl LinuxClient for WaylandClient {
             .map(String::from)
             .collect();
         if uris.is_empty() {
-            return;
+            return false;
         }
         // uri-list para gestores de archivos y apps GTK/WebKit; texto plano
         // con las rutas para lo que no entiende de archivos (editores, chats).
@@ -979,14 +1045,43 @@ impl LinuxClient for WaylandClient {
             source.set_actions(DndAction::Copy);
         }
         let serial = state.serial_tracker.get(SerialKind::MousePress);
-        device.start_drag(Some(&source), &window.surface(), None, serial);
+        let icono = icon.and_then(|(imagen, escala)| {
+            IconoArrastre::nuevo(&state.globals, imagen)
+                .log_err()
+                .map(|icono| {
+                    let tamano = imagen.size(0);
+                    let escala = escala.max(1);
+                    let escala = if tamano.width.0 % escala == 0 && tamano.height.0 % escala == 0 {
+                        escala
+                    } else {
+                        1
+                    };
+                    (icono, escala)
+                })
+        });
+        device.start_drag(
+            Some(&source),
+            &window.surface(),
+            icono.as_ref().map(|(icono, _)| &icono.superficie),
+            serial,
+        );
+        if let Some((icono, escala)) = &icono {
+            // Primero se asigna el rol de icono al iniciar el arrastre y después se publica el búfer.
+            icono.superficie.set_buffer_scale(*escala);
+            icono.superficie.attach(Some(&icono.bufer), 0, 0);
+            icono.superficie.damage(0, 0, i32::MAX, i32::MAX);
+            icono.superficie.commit();
+        }
+        let tiene_icono = icono.is_some();
         if let Some(viejo) = state.drag_saliente.replace(ArrastreSaliente {
             fuente: source,
             ofertas,
             ventana: window,
+            _icono: icono.map(|(icono, _)| icono),
         }) {
             viejo.fuente.destroy();
         }
+        tiene_icono
     }
 
     fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
@@ -2487,13 +2582,19 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 state.drag.data_offer = None;
                 state.drag.window = None;
 
-                // El arrastre propio sigue vivo fuera de la ventana para que
-                // volver a entrar conserve la selección y la operación mover.
-                if state.drag_saliente.is_none() {
-                    let input = PlatformInput::FileDrop(FileDropEvent::Exited {});
-                    drop(state);
-                    drag_window.handle_input(input);
-                }
+                // Avisamos de la salida sin cancelar un arrastre propio:
+                // al volver a entrar se conserva la selección original.
+                let input = if state.drag_saliente.is_some() {
+                    PlatformInput::MouseExited(MouseExitEvent {
+                        position: state.drag.position,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: state.modifiers,
+                    })
+                } else {
+                    PlatformInput::FileDrop(FileDropEvent::Exited)
+                };
+                drop(state);
+                drag_window.handle_input(input);
             }
             wl_data_device::Event::Drop => {
                 let Some(drag_window) = state.drag.window.clone() else {
@@ -2584,9 +2685,6 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for WaylandClientStatePtr {
                     std::io::Write::write_all(&mut destino, &datos).log_err();
                 }
             }
-            wl_data_source::Event::Send { mime_type, fd } => {
-                state.clipboard.send(mime_type, fd);
-            }
             wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished
                 if es_arrastre =>
             {
@@ -2603,6 +2701,28 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for WaylandClientStatePtr {
             wl_data_source::Event::Cancelled => {
                 data_source.destroy();
             }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_source::WlDataSource, gpui::ClipboardItem> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        source: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        item: &gpui::ClipboardItem,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Send { mime_type, fd } => {
+                this.get_client()
+                    .borrow()
+                    .clipboard
+                    .send(item, &mime_type, fd);
+            }
+            wl_data_source::Event::Cancelled => source.destroy(),
             _ => {}
         }
     }

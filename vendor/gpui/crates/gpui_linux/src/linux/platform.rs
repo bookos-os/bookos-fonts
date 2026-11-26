@@ -83,7 +83,13 @@ pub(crate) trait LinuxClient {
     fn reveal_path(&self, path: PathBuf);
     fn write_to_primary(&self, item: ClipboardItem);
     fn write_to_clipboard(&self, item: ClipboardItem);
-    fn start_external_drag(&self, _paths: &[PathBuf]) {}
+    fn start_external_drag(
+        &self,
+        _paths: &[PathBuf],
+        _icon: Option<(&gpui::RenderImage, i32)>,
+    ) -> bool {
+        false
+    }
     fn read_from_primary(&self) -> Option<ClipboardItem>;
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
     fn active_window(&self) -> Option<AnyWindowHandle>;
@@ -614,8 +620,8 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
         self.inner.write_to_clipboard(item)
     }
 
-    fn start_external_drag(&self, paths: &[PathBuf]) {
-        self.inner.start_external_drag(paths)
+    fn start_external_drag(&self, paths: &[PathBuf], icon: Option<(&gpui::RenderImage, i32)>) -> bool {
+        self.inner.start_external_drag(paths, icon)
     }
 
     fn read_from_primary(&self) -> Option<ClipboardItem> {

@@ -1238,7 +1238,13 @@ impl App {
     /// BookOS: empieza un arrastre de estos archivos hacia otras apps. Hay
     /// que llamarlo con el botón aún pulsado: el compositor lo exige.
     pub fn start_external_drag(&self, paths: &[PathBuf]) {
-        self.platform.start_external_drag(paths)
+        self.platform.start_external_drag(paths, None);
+    }
+
+    /// Empieza el arrastre y devuelve si Wayland recibió una imagen para dibujarla.
+    pub fn start_external_drag_with_icon(&self, paths: &[PathBuf], icon: &crate::RenderImage) -> bool {
+        self.platform
+            .start_external_drag(paths, Some((icon, icon.scale_factor.round().max(1.) as i32)))
     }
 
     /// Reads data from the primary selection buffer.

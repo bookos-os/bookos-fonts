@@ -157,7 +157,7 @@ fn write_to_clipboard_inner(item: ClipboardItem) -> Result<()> {
             ClipboardEntry::Image(image) => {
                 write_image_to_clipboard(image)?;
             }
-            ClipboardEntry::ExternalPaths(_) => {}
+            ClipboardEntry::ExternalPaths { .. } => {}
         },
         None => {
             // Writing an empty list of entries just clears the clipboard.
@@ -424,9 +424,10 @@ fn read_files_from_clipboard() -> Option<ClipboardEntry> {
         });
         filenames
     })?;
-    Some(ClipboardEntry::ExternalPaths(ExternalPaths(
-        filenames.into(),
-    )))
+    Some(ClipboardEntry::ExternalPaths {
+        paths: ExternalPaths(filenames.into()),
+        cut: false,
+    })
 }
 
 fn with_clipboard_data<F, R>(format: u32, f: F) -> Option<R>

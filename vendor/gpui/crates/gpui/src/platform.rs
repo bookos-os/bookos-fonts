@@ -217,7 +217,13 @@ pub trait Platform: 'static {
 
     /// BookOS: arrastre de archivos hacia otras apps. Solo Wayland lo
     /// implementa; en el resto no hace nada.
-    fn start_external_drag(&self, _paths: &[PathBuf]) {}
+    fn start_external_drag(
+        &self,
+        _paths: &[PathBuf],
+        _icon: Option<(&crate::RenderImage, i32)>,
+    ) -> bool {
+        false
+    }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn read_from_primary(&self) -> Option<ClipboardItem>;
@@ -2196,10 +2202,32 @@ pub enum ClipboardEntry {
     /// An image entry
     Image(Image),
     /// A file entry
-    ExternalPaths(crate::ExternalPaths),
+    ExternalPaths {
+        /// Archivos de la selección.
+        paths: crate::ExternalPaths,
+        /// El receptor debe mover los archivos al pegarlos.
+        cut: bool,
+    },
 }
 
 impl ClipboardItem {
+    /// Crea una selección de archivos para copiar o mover al pegar.
+    pub fn new_files(paths: Vec<PathBuf>, cut: bool) -> Self {
+        ClipboardEntry::ExternalPaths {
+            paths: crate::ExternalPaths(paths.into()),
+            cut,
+        }
+        .into()
+    }
+
+    /// Devuelve la selección de archivos y si se ha cortado.
+    pub fn files(&self) -> Option<(&[PathBuf], bool)> {
+        self.entries.iter().find_map(|entry| match entry {
+            ClipboardEntry::ExternalPaths { paths, cut } => Some((paths.0.as_slice(), *cut)),
+            _ => None,
+        })
+    }
+
     /// Create a new ClipboardItem::String with no associated metadata
     pub fn new_string(text: String) -> Self {
         Self {
@@ -2244,15 +2272,14 @@ impl ClipboardItem {
             }
         }
 
-        if answer.is_empty() {
-            for entry in self.entries.iter() {
-                if let ClipboardEntry::ExternalPaths(paths) = entry {
-                    for path in &paths.0 {
-                        use std::fmt::Write as _;
-                        _ = write!(answer, "{}", path.display());
-                    }
-                }
-            }
+        if answer.is_empty()
+            && let Some((paths, _)) = self.files()
+        {
+            answer = paths
+                .iter()
+                .map(|path| path.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("\n");
         }
 
         if !answer.is_empty() {
