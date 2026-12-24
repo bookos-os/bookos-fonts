@@ -4,7 +4,7 @@
 %global debug_package %{nil}
 
 Name:           bookos-fonts
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        Fuentes de BookOS: ver, instalar, activar y quitar tipografías
 License:        LicenseRef-BookOS

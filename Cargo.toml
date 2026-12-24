@@ -1,6 +1,6 @@
 [package]
 name = "bookos-fonts"
-version = "0.1.0"
+version = "0.1.1"
 description = "Fuentes de BookOS: ver, instalar y gestionar tipografías"
 edition = "2024"
 
